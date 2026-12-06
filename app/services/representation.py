@@ -1,9 +1,20 @@
 """Build a stable, provider-neutral representation of visual evidence."""
 
 import json
+import logging
+import math
 from typing import Any
 
 from app.schemas import ImageStructure
+
+logger = logging.getLogger(__name__)
+
+# No tokenizer dependency is bundled, so prompt-size budgeting uses the common
+# ~4-characters-per-token rule of thumb. It tends to over-count dense JSON
+# (braces, quotes, decimals), which is the safe direction for a soft budget
+# meant to stay clear of a hard provider context limit (e.g. Groq's 8K models).
+_CHARS_PER_TOKEN_ESTIMATE = 4
+DEFAULT_STRUCTURED_EVIDENCE_MAX_TOKENS = 6000
 
 STRUCTURED_IMAGE_SYSTEM_INSTRUCTION = (
     "You are answering a question about an image using a structured visual-evidence "
@@ -26,12 +37,134 @@ def serialize_image_structure(structure: ImageStructure) -> str:
     )
 
 
-def build_structured_user_message(user_prompt: str, structure: ImageStructure) -> str:
-    """Preserve the user prompt verbatim while appending structured evidence."""
-    evidence = serialize_image_structure(structure)
+def _estimate_tokens(text: str) -> int:
+    """Approximate a token count from character length (see module note)."""
+    return max(1, math.ceil(len(text) / _CHARS_PER_TOKEN_ESTIMATE))
+
+
+def _compact_ocr_region(region: dict[str, Any]) -> dict[str, Any]:
+    """Keep only what the text LLM needs; polygons/pixel boxes serve the
+    frontend's evidence inspector, which already does not display them."""
+    compact: dict[str, Any] = {"text": region.get("text", "")}
+    if region.get("confidence") is not None:
+        compact["confidence"] = region["confidence"]
+    return compact
+
+
+def _compact_detection(detection: dict[str, Any]) -> dict[str, Any]:
+    """Drop the opaque class_id and the pixel bbox, which duplicates the
+    normalized bbox already kept for spatial reasoning."""
+    return {
+        "label": detection.get("label", "unknown"),
+        "confidence": detection.get("confidence"),
+        "bbox_normalized": detection.get("bbox_normalized"),
+    }
+
+
+def build_prompt_evidence(
+    structure: ImageStructure,
+    *,
+    max_tokens: int = DEFAULT_STRUCTURED_EVIDENCE_MAX_TOKENS,
+) -> dict[str, Any]:
+    """Build the JSON evidence actually sent to the text LLM.
+
+    This always drops fields the LLM does not need (processing timings, OCR
+    polygons/pixel boxes, detection class ids/pixel boxes): the full,
+    uncompacted `ImageStructure` is still returned to the API/frontend and
+    persisted separately, so nothing is lost for inspection or evaluation.
+
+    If the compacted evidence still exceeds an approximate `max_tokens`
+    budget, OCR regions and detections are dropped lowest-confidence first
+    until it fits, so the prompt stays well clear of a hard provider context
+    limit (e.g. Groq's 8K-token models) regardless of image complexity.
+    """
+    droppable: list[dict[str, Any]] = [
+        {
+            "kind": "ocr",
+            "confidence": region.confidence if region.confidence is not None else -1.0,
+            "payload": _compact_ocr_region(region.model_dump()),
+        }
+        for region in structure.ocr_regions
+    ] + [
+        {
+            "kind": "detection",
+            "confidence": detection.confidence,
+            "payload": _compact_detection(detection.model_dump()),
+        }
+        for detection in structure.detections
+    ]
+    # Highest-confidence evidence survives trimming first.
+    droppable.sort(key=lambda item: item["confidence"], reverse=True)
+
+    def render(
+        kept: list[dict[str, Any]],
+        relationships: list[dict[str, Any]],
+        omitted_ocr_regions: int,
+        omitted_detections: int,
+    ) -> dict[str, Any]:
+        evidence: dict[str, Any] = {
+            "schema_version": structure.schema_version,
+            "image": structure.image,
+            "ocr_regions": [item["payload"] for item in kept if item["kind"] == "ocr"],
+            "detections": [item["payload"] for item in kept if item["kind"] == "detection"],
+            "relationships": relationships,
+        }
+        # Included as soon as anything is dropped, so the metadata itself is
+        # accounted for by the size check below rather than added afterward.
+        if omitted_ocr_regions or omitted_detections:
+            evidence["evidence_truncated"] = True
+            evidence["omitted_ocr_regions"] = omitted_ocr_regions
+            evidence["omitted_detections"] = omitted_detections
+        return evidence
+
+    def size_of(evidence: dict[str, Any]) -> int:
+        return _estimate_tokens(json.dumps(evidence, ensure_ascii=False, separators=(",", ":")))
+
+    relationships = list(structure.relationships)
+    omitted_ocr_regions = 0
+    omitted_detections = 0
+    evidence = render(droppable, relationships, omitted_ocr_regions, omitted_detections)
+    estimated_tokens = size_of(evidence)
+
+    while estimated_tokens > max_tokens and droppable:
+        dropped = droppable.pop()  # lowest confidence, since sorted descending
+        if dropped["kind"] == "ocr":
+            omitted_ocr_regions += 1
+        else:
+            omitted_detections += 1
+        evidence = render(droppable, relationships, omitted_ocr_regions, omitted_detections)
+        estimated_tokens = size_of(evidence)
+
+    # Relationships are derived, not primary evidence, and are already capped
+    # upstream; trim them last, only if everything else was not enough.
+    while estimated_tokens > max_tokens and relationships:
+        relationships = relationships[: len(relationships) // 2]
+        evidence = render(droppable, relationships, omitted_ocr_regions, omitted_detections)
+        estimated_tokens = size_of(evidence)
+
+    if omitted_ocr_regions or omitted_detections:
+        logger.warning(
+            "structured_evidence_truncated max_tokens=%s estimated_tokens=%s omitted_ocr_regions=%s omitted_detections=%s",
+            max_tokens, estimated_tokens, omitted_ocr_regions, omitted_detections,
+        )
+
+    return evidence
+
+
+def build_structured_user_message(
+    user_prompt: str,
+    structure: ImageStructure,
+    *,
+    max_tokens: int = DEFAULT_STRUCTURED_EVIDENCE_MAX_TOKENS,
+) -> str:
+    """Preserve the user prompt verbatim while appending structured evidence,
+    compacted and bounded to an approximate token budget (see
+    `build_prompt_evidence`)."""
+    evidence = build_prompt_evidence(structure, max_tokens=max_tokens)
+    serialized = json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))
     return (
         f"User request (verbatim):\n{user_prompt}\n\n"
-        f"Structured image evidence (JSON):\n{evidence}"
+        f"Structured image evidence (JSON):\n{serialized}"
     )
 
 

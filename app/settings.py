@@ -47,7 +47,14 @@ class Settings(BaseSettings):
     yolo_image_size: int = Field(default=640, gt=0)
     yolo_device: str = "intel:cpu"
     paddleocr_language: str = "en"
+    # Optional explicit PaddleOCR model overrides. Left unset (the default),
+    # a known-fast detector/recognizer pairing is used for
+    # PADDLEOCR_LANGUAGE=en (see paddle_ocr.py), and paddleocr's own
+    # per-language default is used for any other language.
+    paddleocr_detection_model_name: str | None = None
+    paddleocr_recognition_model_name: str | None = None
     preload_models_on_startup: bool = True
+    structured_evidence_max_tokens: int = Field(default=6000, gt=0)
     max_upload_size_mb: int = Field(default=15, gt=0)
     results_db_path: str = "data/results.sqlite3"
     pricing_config_path: str = "config/model_pricing.json"

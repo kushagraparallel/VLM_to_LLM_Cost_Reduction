@@ -5,10 +5,55 @@ from __future__ import annotations
 import base64
 import logging
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from time import perf_counter
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+# Cached at module (process) scope, keyed by the config values that determine
+# a client's identity, so repeated requests reuse one SDK client and its
+# underlying HTTP connection pool instead of paying new-connection/TLS setup
+# cost on every provider call. A failed construction (e.g. missing API key)
+# raises and is never cached, so it is retried on the next call.
+@lru_cache(maxsize=8)
+def _cached_gemini_client(use_vertexai: bool, project: str | None, location: str, api_key: str | None) -> Any:
+    from google import genai
+
+    if use_vertexai:
+        if not project:
+            raise ValueError("GOOGLE_CLOUD_PROJECT is required when GEMINI_USE_VERTEXAI=true.")
+        return genai.Client(vertexai=True, project=project, location=location)
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY is required for the Gemini Developer API.")
+    return genai.Client(api_key=api_key)
+
+
+@lru_cache(maxsize=8)
+def _cached_groq_client(api_key: str | None) -> Any:
+    from groq import Groq
+
+    if not api_key:
+        raise ValueError("GROQ_API_KEY is required for the Groq provider.")
+    return Groq(api_key=api_key)
+
+
+@lru_cache(maxsize=8)
+def _cached_bedrock_client(
+    region: str, access_key_id: str | None, secret_access_key: str | None, session_token: str | None
+) -> Any:
+    import boto3
+
+    credentials = {}
+    if access_key_id and secret_access_key:
+        credentials = {
+            "aws_access_key_id": access_key_id,
+            "aws_secret_access_key": secret_access_key,
+        }
+        if session_token:
+            credentials["aws_session_token"] = session_token
+    return boto3.client("bedrock-runtime", region_name=region, **credentials)
 
 
 @dataclass(frozen=True)
@@ -82,19 +127,12 @@ class ModelProvider:
         raise ValueError(f"Unsupported vision provider: {provider}")
 
     def _gemini_client(self) -> Any:
-        from google import genai
-
-        if self.settings.gemini_use_vertexai:
-            if not self.settings.google_cloud_project:
-                raise ValueError("GOOGLE_CLOUD_PROJECT is required when GEMINI_USE_VERTEXAI=true.")
-            return genai.Client(
-                vertexai=True,
-                project=self.settings.google_cloud_project,
-                location=self.settings.google_cloud_location,
-            )
-        if not self.settings.gemini_api_key:
-            raise ValueError("GEMINI_API_KEY is required for the Gemini Developer API.")
-        return genai.Client(api_key=self.settings.gemini_api_key)
+        return _cached_gemini_client(
+            self.settings.gemini_use_vertexai,
+            self.settings.google_cloud_project,
+            self.settings.google_cloud_location,
+            self.settings.gemini_api_key,
+        )
 
     def _gemini_text(self, model: str, prompt: str, system_instruction: str) -> GenerationResult:
         from google.genai import types
@@ -133,11 +171,7 @@ class ModelProvider:
         )
 
     def _groq_client(self) -> Any:
-        from groq import Groq
-
-        if not self.settings.groq_api_key:
-            raise ValueError("GROQ_API_KEY is required for the Groq provider.")
-        return Groq(api_key=self.settings.groq_api_key)
+        return _cached_groq_client(self.settings.groq_api_key)
 
     def _groq_text(self, model: str, prompt: str, system_instruction: str) -> GenerationResult:
         started = perf_counter()
@@ -181,18 +215,11 @@ class ModelProvider:
         )
 
     def _bedrock_client(self) -> Any:
-        import boto3
-
-        credentials = {}
-        if self.settings.aws_access_key_id and self.settings.aws_secret_access_key:
-            credentials = {
-                "aws_access_key_id": self.settings.aws_access_key_id,
-                "aws_secret_access_key": self.settings.aws_secret_access_key,
-            }
-            if self.settings.aws_session_token:
-                credentials["aws_session_token"] = self.settings.aws_session_token
-        return boto3.client(
-            "bedrock-runtime", region_name=self.settings.aws_region, **credentials
+        return _cached_bedrock_client(
+            self.settings.aws_region,
+            self.settings.aws_access_key_id,
+            self.settings.aws_secret_access_key,
+            self.settings.aws_session_token,
         )
 
     def _bedrock_text(self, model: str, prompt: str, system_instruction: str) -> GenerationResult:

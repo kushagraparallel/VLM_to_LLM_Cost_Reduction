@@ -192,14 +192,26 @@ async def _run_structured_pipeline_path(
     settings: Settings,
 ) -> dict[str, Any]:
     """Run OCR, detection, representation building, and the text LLM call to completion."""
-    ocr_started = perf_counter()
-    ocr_regions = await run_in_threadpool(extract_text, image_array)
-    ocr_seconds = round(perf_counter() - ocr_started, 6)
-    logger.info("comparison_ocr_completed run_id=%s regions=%s duration_seconds=%.4f", run_id, len(ocr_regions), ocr_seconds)
 
-    detection_started = perf_counter()
-    detections = await run_in_threadpool(detect_objects, image)
-    detection_seconds = round(perf_counter() - detection_started, 6)
+    async def timed_ocr() -> tuple[list[dict[str, Any]], float]:
+        started = perf_counter()
+        regions = await run_in_threadpool(extract_text, image_array)
+        return regions, round(perf_counter() - started, 6)
+
+    async def timed_detection() -> tuple[list[dict[str, Any]], float]:
+        started = perf_counter()
+        boxes = await run_in_threadpool(detect_objects, image)
+        return boxes, round(perf_counter() - started, 6)
+
+    # OCR and detection are independent of each other, so run them
+    # concurrently instead of back-to-back; local_processing_seconds then
+    # reflects the actual (overlapped) wall-clock time, not their sum.
+    local_started = perf_counter()
+    (ocr_regions, ocr_seconds), (detections, detection_seconds) = await asyncio.gather(
+        timed_ocr(), timed_detection()
+    )
+    local_processing_seconds = round(perf_counter() - local_started, 6)
+    logger.info("comparison_ocr_completed run_id=%s regions=%s duration_seconds=%.4f", run_id, len(ocr_regions), ocr_seconds)
     logger.info("comparison_detection_completed run_id=%s detections=%s duration_seconds=%.4f", run_id, len(detections), detection_seconds)
 
     structure = await run_in_threadpool(
@@ -212,7 +224,9 @@ async def _run_structured_pipeline_path(
             "detection_seconds": detection_seconds,
         },
     )
-    structured_prompt = build_structured_user_message(user_prompt, structure)
+    structured_prompt = build_structured_user_message(
+        user_prompt, structure, max_tokens=settings.structured_evidence_max_tokens
+    )
     logger.debug("comparison_representation_built run_id=%s ocr_regions=%s detections=%s relationships=%s", run_id, len(ocr_regions), len(detections), len(structure.relationships))
 
     llm_result = await _safe_provider_call(
@@ -231,8 +245,10 @@ async def _run_structured_pipeline_path(
     llm_result.setdefault("provider", llm_provider)
     llm_result.setdefault("model", llm_model)
 
+    # OCR and detection ran concurrently above, so the wall-clock local-processing
+    # time is local_processing_seconds (measured directly), not their sum.
     pipeline_seconds = round(
-        ocr_seconds + detection_seconds + float(llm_result.get("latency_seconds", 0.0)),
+        local_processing_seconds + float(llm_result.get("latency_seconds", 0.0)),
         6,
     )
     return {
@@ -240,7 +256,7 @@ async def _run_structured_pipeline_path(
         "model": llm_model,
         "answer": llm_result.get("text"),
         "provider_result": llm_result,
-        "local_processing_seconds": round(ocr_seconds + detection_seconds, 6),
+        "local_processing_seconds": local_processing_seconds,
         "ocr_seconds": ocr_seconds,
         "detection_seconds": detection_seconds,
         "path_seconds": pipeline_seconds,

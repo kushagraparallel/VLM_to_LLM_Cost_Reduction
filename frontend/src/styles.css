@@ -68,8 +68,18 @@ textarea:focus { border-color: #688aa2; box-shadow: 0 0 0 3px rgba(70, 113, 143,
 .result-heading .eyebrow { font-size: 9px; margin-bottom: 7px; }
 .result-heading h2 { font-size: 19px; letter-spacing: -.035em; margin: 0; }
 .model-chip { font-size: 10px; line-height: 1.4; color: #4e687a; background: #eff4f7; padding: 6px 8px; border-radius: 7px; text-align: right; overflow-wrap: anywhere; max-width: 44%; }
-.answer { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75; color: #344655; font-size: 13px; padding: 19px 0; min-height: 160px; flex: 1; }
-.answer-pending { display: flex; align-items: center; gap: 12px; color: #758391; font-size: 12px; }
+.answer { overflow-wrap: anywhere; line-height: 1.75; color: #344655; font-size: 13px; padding: 19px 0; min-height: 160px; flex: 1; }
+.answer-pending { display: flex; align-items: center; gap: 12px; color: #758391; font-size: 12px; white-space: pre-wrap; }
+.markdown-body > :first-child { margin-top: 0; }
+.markdown-body > :last-child { margin-bottom: 0; }
+.markdown-body p, .markdown-body ul, .markdown-body ol { margin: 0 0 12px; }
+.markdown-body ul, .markdown-body ol { padding-left: 20px; }
+.markdown-body li { margin-bottom: 4px; }
+.markdown-body code { background: #eef2f5; padding: 1px 5px; border-radius: 4px; font-size: 12px; overflow-wrap: anywhere; }
+.markdown-body pre { background: #0f1b24; color: #e8eef2; padding: 12px 14px; border-radius: 8px; overflow-x: auto; margin: 0 0 12px; }
+.markdown-body pre code { background: transparent; padding: 0; color: inherit; }
+.markdown-body .katex-display { overflow-x: auto; overflow-y: hidden; padding: 6px 0; margin: 0 0 12px; }
+.markdown-body .katex { font-size: 1.05em; }
 .error-panel { background: #fff2f0; color: #8b342b; padding: 15px; margin: 17px 0; border-radius: 9px; line-height: 1.5; }
 .error-panel p { margin: 5px 0 0; overflow-wrap: anywhere; font-size: 12px; }
 .metrics-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin-top: auto; }

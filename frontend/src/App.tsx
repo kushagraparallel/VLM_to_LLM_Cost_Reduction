@@ -1,4 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import ReactMarkdown from "react-markdown";
+import rehypeKatex from "rehype-katex";
+import remarkMath from "remark-math";
 
 type ModelResult = {
   provider?: string;
@@ -91,7 +94,11 @@ function ResultCard({
           <p>{result.error}</p>
         </div>
       ) : (
-        <div className="answer">{answer || "The provider returned an empty response."}</div>
+        <div className="answer markdown-body">
+          <ReactMarkdown remarkPlugins={[remarkMath]} rehypePlugins={[rehypeKatex]}>
+            {normalizeLatexDelimiters(answer || "The provider returned an empty response.")}
+          </ReactMarkdown>
+        </div>
       )}
       <div className="metrics-grid">
         <Metric label="Path latency" value={formatSeconds(result?.path_seconds)} />
@@ -111,6 +118,19 @@ function parseSseFrame(frame: string): { event: string; data: string } | null {
   const dataMatch = frame.match(/^data: (.*)$/m);
   if (!dataMatch) return null;
   return { event: eventMatch?.[1] ?? "message", data: dataMatch[1] };
+}
+
+/**
+ * remark-math only recognizes `$...$`/`$$...$$`; several providers emit the
+ * LaTeX-native `\(...\)`/`\[...\]` delimiters instead, so normalize those to
+ * dollar-sign form before Markdown parsing.
+ */
+function normalizeLatexDelimiters(text: string): string {
+  return text
+    // Block math needs the `$$` fences on their own lines, surrounded by
+    // blank lines, or remark-math parses it as inline math instead.
+    .replace(/\\\[([\s\S]*?)\\\]/g, (_match, expression: string) => `\n\n$$\n${expression.trim()}\n$$\n\n`)
+    .replace(/\\\(([\s\S]*?)\\\)/g, (_match, expression: string) => `$${expression.trim()}$`);
 }
 
 export default function App() {
