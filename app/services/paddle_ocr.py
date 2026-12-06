@@ -56,6 +56,11 @@ def _extract_result_payload(result: Any) -> dict[str, Any]:
     return {}
 
 
+def warm_up() -> None:
+    """Eagerly initialize the OCR engine so the first request does not pay load latency."""
+    _get_ocr_engine()
+
+
 def extract_text(image_array: np.ndarray) -> list[dict[str, Any]]:
     """Return recognized text, confidence, polygon, and bounding box per region."""
     started = perf_counter()

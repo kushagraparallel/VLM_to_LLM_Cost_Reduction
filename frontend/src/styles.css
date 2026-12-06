@@ -69,6 +69,7 @@ textarea:focus { border-color: #688aa2; box-shadow: 0 0 0 3px rgba(70, 113, 143,
 .result-heading h2 { font-size: 19px; letter-spacing: -.035em; margin: 0; }
 .model-chip { font-size: 10px; line-height: 1.4; color: #4e687a; background: #eff4f7; padding: 6px 8px; border-radius: 7px; text-align: right; overflow-wrap: anywhere; max-width: 44%; }
 .answer { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75; color: #344655; font-size: 13px; padding: 19px 0; min-height: 160px; flex: 1; }
+.answer-pending { display: flex; align-items: center; gap: 12px; color: #758391; font-size: 12px; }
 .error-panel { background: #fff2f0; color: #8b342b; padding: 15px; margin: 17px 0; border-radius: 9px; line-height: 1.5; }
 .error-panel p { margin: 5px 0 0; overflow-wrap: anywhere; font-size: 12px; }
 .metrics-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin-top: auto; }

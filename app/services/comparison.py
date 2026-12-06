@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
@@ -114,20 +114,12 @@ def _estimate_cost(
         return None
 
 
-async def run_comparison(
-    *,
-    run_id: str,
+def _resolve_pipeline(
     settings: Settings,
-    image_bytes: bytes,
-    image: Image.Image,
-    image_array: Any,
-    mime_type: str,
-    user_prompt: str,
-    vlm_provider_override: str | None = None,
-    llm_provider_override: str | None = None,
-) -> dict[str, Any]:
-    """Run the two paths and report independent latency/usage metadata."""
-    provider = ModelProvider(settings)
+    vlm_provider_override: str | None,
+    llm_provider_override: str | None,
+) -> tuple[str, str, str, str, str, str]:
+    """Resolve provider/model names and pricing keys, or raise ValueError."""
     vlm_provider = (vlm_provider_override or settings.vlm_provider).lower()
     llm_provider = (llm_provider_override or settings.llm_provider).lower()
     vlm_model = {
@@ -146,36 +138,69 @@ async def run_comparison(
     if not llm_model:
         raise ValueError(f"No text model is configured for provider '{llm_provider}'.")
 
-    total_started = perf_counter()
-    logger.info("comparison_pipeline_started run_id=%s vlm_provider=%s vlm_model=%s llm_provider=%s llm_model=%s", run_id, vlm_provider, vlm_model, llm_provider, llm_model)
     vlm_pricing_key = "vertex_gemini" if vlm_provider == "gemini" and settings.gemini_use_vertexai else vlm_provider
     llm_pricing_key = "vertex_gemini" if llm_provider == "gemini" and settings.gemini_use_vertexai else llm_provider
-    vlm_task = asyncio.create_task(
-        _safe_provider_call(
-            provider.generate_image,
-            vlm_provider,
-            vlm_model,
-            image_bytes,
-            mime_type,
-            user_prompt,
-            run_id=run_id,
-            provider=vlm_provider,
-            operation="image",
-            database_path=settings.results_db_path,
-            pricing_config_path=settings.pricing_config_path,
-            pricing_provider_key=vlm_pricing_key,
-        )
-    )
+    return vlm_provider, vlm_model, vlm_pricing_key, llm_provider, llm_model, llm_pricing_key
 
+
+async def _run_direct_vlm_path(
+    *,
+    provider: ModelProvider,
+    vlm_provider: str,
+    vlm_model: str,
+    vlm_pricing_key: str,
+    image_bytes: bytes,
+    mime_type: str,
+    user_prompt: str,
+    run_id: str,
+    settings: Settings,
+) -> dict[str, Any]:
+    """Run the direct-VLM path to completion, independent of the structured path."""
+    vlm_result = await _safe_provider_call(
+        provider.generate_image,
+        vlm_provider,
+        vlm_model,
+        image_bytes,
+        mime_type,
+        user_prompt,
+        run_id=run_id,
+        provider=vlm_provider,
+        operation="image",
+        database_path=settings.results_db_path,
+        pricing_config_path=settings.pricing_config_path,
+        pricing_provider_key=vlm_pricing_key,
+    )
+    vlm_result.setdefault("provider", vlm_provider)
+    vlm_result.setdefault("model", vlm_model)
+    return {
+        **vlm_result,
+        "path_seconds": vlm_result.get("latency_seconds"),
+        "cost_scope": "provider API estimate; local compute excluded",
+    }
+
+
+async def _run_structured_pipeline_path(
+    *,
+    provider: ModelProvider,
+    llm_provider: str,
+    llm_model: str,
+    llm_pricing_key: str,
+    image: Image.Image,
+    image_array: Any,
+    user_prompt: str,
+    run_id: str,
+    settings: Settings,
+) -> dict[str, Any]:
+    """Run OCR, detection, representation building, and the text LLM call to completion."""
     ocr_started = perf_counter()
     ocr_regions = await run_in_threadpool(extract_text, image_array)
     ocr_seconds = round(perf_counter() - ocr_started, 6)
-    logger.info("comparison_ocr_completed regions=%s duration_seconds=%.4f", len(ocr_regions), ocr_seconds)
+    logger.info("comparison_ocr_completed run_id=%s regions=%s duration_seconds=%.4f", run_id, len(ocr_regions), ocr_seconds)
 
     detection_started = perf_counter()
     detections = await run_in_threadpool(detect_objects, image)
     detection_seconds = round(perf_counter() - detection_started, 6)
-    logger.info("comparison_detection_completed detections=%s duration_seconds=%.4f", len(detections), detection_seconds)
+    logger.info("comparison_detection_completed run_id=%s detections=%s duration_seconds=%.4f", run_id, len(detections), detection_seconds)
 
     structure = await run_in_threadpool(
         structure_to_dict,
@@ -188,7 +213,7 @@ async def run_comparison(
         },
     )
     structured_prompt = build_structured_user_message(user_prompt, structure)
-    logger.debug("comparison_representation_built ocr_regions=%s detections=%s relationships=%s", len(ocr_regions), len(detections), len(structure.relationships))
+    logger.debug("comparison_representation_built run_id=%s ocr_regions=%s detections=%s relationships=%s", run_id, len(ocr_regions), len(detections), len(structure.relationships))
 
     llm_result = await _safe_provider_call(
         provider.generate_text,
@@ -203,10 +228,6 @@ async def run_comparison(
         pricing_config_path=settings.pricing_config_path,
         pricing_provider_key=llm_pricing_key,
     )
-    vlm_result = await vlm_task
-
-    vlm_result.setdefault("provider", vlm_provider)
-    vlm_result.setdefault("model", vlm_model)
     llm_result.setdefault("provider", llm_provider)
     llm_result.setdefault("model", llm_model)
 
@@ -214,37 +235,184 @@ async def run_comparison(
         ocr_seconds + detection_seconds + float(llm_result.get("latency_seconds", 0.0)),
         6,
     )
-    vlm_seconds = vlm_result.get("latency_seconds")
-    pipeline_cost = llm_result.get("estimated_cost_usd")
-    logger.info("comparison_pipeline_completed elapsed_seconds=%.4f direct_vlm_seconds=%s structured_pipeline_seconds=%.4f", perf_counter() - total_started, vlm_seconds, pipeline_seconds)
+    return {
+        "provider": llm_provider,
+        "model": llm_model,
+        "answer": llm_result.get("text"),
+        "provider_result": llm_result,
+        "local_processing_seconds": round(ocr_seconds + detection_seconds, 6),
+        "ocr_seconds": ocr_seconds,
+        "detection_seconds": detection_seconds,
+        "path_seconds": pipeline_seconds,
+        "cost_estimate_usd": llm_result.get("estimated_cost_usd"),
+        "cost_scope": "text-model API estimate; local compute excluded",
+        "representation": structure.model_dump(mode="json"),
+    }
+
+
+def _path_failure_payload(exc: Exception) -> dict[str, Any]:
+    """Shape an unexpected path-level failure like a provider-call failure."""
+    return {
+        "error": f"{type(exc).__name__}: {exc}",
+        "path_seconds": None,
+        "cost_scope": "",
+    }
+
+
+async def run_comparison(
+    *,
+    run_id: str,
+    settings: Settings,
+    image_bytes: bytes,
+    image: Image.Image,
+    image_array: Any,
+    mime_type: str,
+    user_prompt: str,
+    vlm_provider_override: str | None = None,
+    llm_provider_override: str | None = None,
+) -> dict[str, Any]:
+    """Run the two paths concurrently and report independent latency/usage metadata."""
+    provider = ModelProvider(settings)
+    vlm_provider, vlm_model, vlm_pricing_key, llm_provider, llm_model, llm_pricing_key = _resolve_pipeline(
+        settings, vlm_provider_override, llm_provider_override
+    )
+
+    total_started = perf_counter()
+    logger.info("comparison_pipeline_started run_id=%s vlm_provider=%s vlm_model=%s llm_provider=%s llm_model=%s", run_id, vlm_provider, vlm_model, llm_provider, llm_model)
+
+    direct_vlm, structured_pipeline = await asyncio.gather(
+        _run_direct_vlm_path(
+            provider=provider,
+            vlm_provider=vlm_provider,
+            vlm_model=vlm_model,
+            vlm_pricing_key=vlm_pricing_key,
+            image_bytes=image_bytes,
+            mime_type=mime_type,
+            user_prompt=user_prompt,
+            run_id=run_id,
+            settings=settings,
+        ),
+        _run_structured_pipeline_path(
+            provider=provider,
+            llm_provider=llm_provider,
+            llm_model=llm_model,
+            llm_pricing_key=llm_pricing_key,
+            image=image,
+            image_array=image_array,
+            user_prompt=user_prompt,
+            run_id=run_id,
+            settings=settings,
+        ),
+    )
+
+    vlm_seconds = direct_vlm.get("path_seconds")
+    pipeline_seconds = structured_pipeline.get("path_seconds")
+    logger.info("comparison_pipeline_completed run_id=%s elapsed_seconds=%.4f direct_vlm_seconds=%s structured_pipeline_seconds=%s", run_id, perf_counter() - total_started, vlm_seconds, pipeline_seconds)
 
     return {
         "run_id": run_id,
         "user_prompt": user_prompt,
-        "direct_vlm": {
-            **vlm_result,
-            "path_seconds": vlm_seconds,
-            "cost_scope": "provider API estimate; local compute excluded",
-        },
-        "structured_pipeline": {
-            "provider": llm_provider,
-            "model": llm_model,
-            "answer": llm_result.get("text"),
-            "provider_result": llm_result,
-            "local_processing_seconds": round(ocr_seconds + detection_seconds, 6),
-            "ocr_seconds": ocr_seconds,
-            "detection_seconds": detection_seconds,
-            "path_seconds": pipeline_seconds,
-            "cost_estimate_usd": pipeline_cost,
-            "cost_scope": "text-model API estimate; local compute excluded",
-            "representation": structure.model_dump(mode="json"),
-        },
+        "direct_vlm": direct_vlm,
+        "structured_pipeline": structured_pipeline,
         "comparison": {
             "preferred_path": None,
             "direct_vlm_seconds": vlm_seconds,
             "structured_pipeline_seconds": pipeline_seconds,
-            "direct_vlm_cost_usd": vlm_result.get("estimated_cost_usd"),
-            "structured_pipeline_cost_usd": pipeline_cost,
+            "direct_vlm_cost_usd": direct_vlm.get("estimated_cost_usd"),
+            "structured_pipeline_cost_usd": structured_pipeline.get("cost_estimate_usd"),
             "elapsed_wall_seconds": round(perf_counter() - total_started, 6),
         },
+    }
+
+
+async def run_comparison_stream(
+    *,
+    run_id: str,
+    settings: Settings,
+    image_bytes: bytes,
+    image: Image.Image,
+    image_array: Any,
+    mime_type: str,
+    user_prompt: str,
+    vlm_provider_override: str | None = None,
+    llm_provider_override: str | None = None,
+) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    """Yield (event_name, payload) pairs as each path finishes, in completion order.
+
+    Whichever of "direct_vlm" or "structured_pipeline" finishes first is yielded
+    first, so a caller can render it without waiting for the slower path. A final
+    "comparison" event carries the cross-path summary, and a "result" event carries
+    the full record for persistence.
+    """
+    provider = ModelProvider(settings)
+    vlm_provider, vlm_model, vlm_pricing_key, llm_provider, llm_model, llm_pricing_key = _resolve_pipeline(
+        settings, vlm_provider_override, llm_provider_override
+    )
+
+    total_started = perf_counter()
+    logger.info("comparison_stream_started run_id=%s vlm_provider=%s vlm_model=%s llm_provider=%s llm_model=%s", run_id, vlm_provider, vlm_model, llm_provider, llm_model)
+
+    task_names: dict[asyncio.Task, str] = {
+        asyncio.create_task(
+            _run_direct_vlm_path(
+                provider=provider,
+                vlm_provider=vlm_provider,
+                vlm_model=vlm_model,
+                vlm_pricing_key=vlm_pricing_key,
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                user_prompt=user_prompt,
+                run_id=run_id,
+                settings=settings,
+            )
+        ): "direct_vlm",
+        asyncio.create_task(
+            _run_structured_pipeline_path(
+                provider=provider,
+                llm_provider=llm_provider,
+                llm_model=llm_model,
+                llm_pricing_key=llm_pricing_key,
+                image=image,
+                image_array=image_array,
+                user_prompt=user_prompt,
+                run_id=run_id,
+                settings=settings,
+            )
+        ): "structured_pipeline",
+    }
+
+    results: dict[str, dict[str, Any]] = {}
+    pending = set(task_names)
+    while pending:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            name = task_names[task]
+            try:
+                payload = task.result()
+            except Exception as exc:  # noqa: BLE001 - surface as a failed path, not a crashed stream
+                logger.exception("comparison_path_failed run_id=%s path=%s", run_id, name)
+                payload = _path_failure_payload(exc)
+            results[name] = payload
+            logger.info("comparison_path_completed run_id=%s path=%s elapsed_seconds=%.4f", run_id, name, perf_counter() - total_started)
+            yield name, payload
+
+    direct_vlm = results["direct_vlm"]
+    structured_pipeline = results["structured_pipeline"]
+    comparison = {
+        "preferred_path": None,
+        "direct_vlm_seconds": direct_vlm.get("path_seconds"),
+        "structured_pipeline_seconds": structured_pipeline.get("path_seconds"),
+        "direct_vlm_cost_usd": direct_vlm.get("estimated_cost_usd"),
+        "structured_pipeline_cost_usd": structured_pipeline.get("cost_estimate_usd"),
+        "elapsed_wall_seconds": round(perf_counter() - total_started, 6),
+    }
+    logger.info("comparison_stream_completed run_id=%s elapsed_seconds=%.4f", run_id, comparison["elapsed_wall_seconds"])
+    yield "comparison", comparison
+
+    yield "result", {
+        "run_id": run_id,
+        "user_prompt": user_prompt,
+        "direct_vlm": direct_vlm,
+        "structured_pipeline": structured_pipeline,
+        "comparison": comparison,
     }

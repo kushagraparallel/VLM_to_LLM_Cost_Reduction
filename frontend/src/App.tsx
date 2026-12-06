@@ -16,26 +16,15 @@ type ModelResult = {
   error?: string;
 };
 
-type ComparisonResult = {
-  run_id: string;
-  user_prompt: string;
-  direct_vlm: ModelResult;
-  structured_pipeline: ModelResult & {
-    provider_result?: ModelResult;
-    local_processing_seconds?: number;
-    ocr_seconds?: number;
-    detection_seconds?: number;
-    representation?: {
-      ocr_regions?: Array<{ text: string; confidence?: number | null }>;
-      detections?: Array<{ label: string; confidence: number; bbox_xyxy: number[] }>;
-      relationships?: Array<{ subject_label: string; relation: string; object_label: string }>;
-    };
-  };
-  comparison: {
-    direct_vlm_seconds?: number | null;
-    structured_pipeline_seconds?: number | null;
-    direct_vlm_cost_usd?: number | null;
-    structured_pipeline_cost_usd?: number | null;
+type StructuredPipelineResult = ModelResult & {
+  provider_result?: ModelResult;
+  local_processing_seconds?: number;
+  ocr_seconds?: number;
+  detection_seconds?: number;
+  representation?: {
+    ocr_regions?: Array<{ text: string; confidence?: number | null }>;
+    detections?: Array<{ label: string; confidence: number; bbox_xyxy: number[] }>;
+    relationships?: Array<{ subject_label: string; relation: string; object_label: string }>;
   };
 };
 
@@ -71,7 +60,7 @@ function ResultCard({
   answer,
   provider,
   model,
-  elapsed,
+  loading,
   result,
 }: {
   title: string;
@@ -79,8 +68,8 @@ function ResultCard({
   answer?: string | null;
   provider?: string;
   model?: string;
-  elapsed?: number | null;
-  result: ModelResult;
+  loading: boolean;
+  result: ModelResult | null;
 }) {
   return (
     <article className="result-card">
@@ -91,7 +80,12 @@ function ResultCard({
         </div>
         <span className="model-chip">{provider || "Provider"} · {model || "Model"}</span>
       </div>
-      {result.error ? (
+      {loading ? (
+        <div className="answer answer-pending">
+          <span className="spinner dark-spinner" />
+          <span>Waiting for this path to finish…</span>
+        </div>
+      ) : result?.error ? (
         <div className="error-panel">
           <strong>This path failed</strong>
           <p>{result.error}</p>
@@ -100,15 +94,23 @@ function ResultCard({
         <div className="answer">{answer || "The provider returned an empty response."}</div>
       )}
       <div className="metrics-grid">
-        <Metric label="Path latency" value={formatSeconds(elapsed)} />
-        <Metric label="Estimated API cost" value={formatCost(result.estimated_cost_usd ?? result.cost_estimate_usd)} />
-        <Metric label="Input tokens" value={formatTokens(result.input_tokens)} />
-        <Metric label="Output tokens" value={formatTokens(result.output_tokens)} />
-        {result.reasoning_tokens != null && <Metric label="Reasoning tokens" value={formatTokens(result.reasoning_tokens)} />}
+        <Metric label="Path latency" value={formatSeconds(result?.path_seconds)} />
+        <Metric label="Estimated API cost" value={formatCost(result?.estimated_cost_usd ?? result?.cost_estimate_usd)} />
+        <Metric label="Input tokens" value={formatTokens(result?.input_tokens)} />
+        <Metric label="Output tokens" value={formatTokens(result?.output_tokens)} />
+        {result?.reasoning_tokens != null && <Metric label="Reasoning tokens" value={formatTokens(result.reasoning_tokens)} />}
       </div>
-      {result.cost_scope && <p className="metric-note">{result.cost_scope}</p>}
+      {result?.cost_scope && <p className="metric-note">{result.cost_scope}</p>}
     </article>
   );
+}
+
+/** Split a raw SSE byte chunk stream into "event: ...\ndata: ...\n\n" frames. */
+function parseSseFrame(frame: string): { event: string; data: string } | null {
+  const eventMatch = frame.match(/^event: (.+)$/m);
+  const dataMatch = frame.match(/^data: (.*)$/m);
+  if (!dataMatch) return null;
+  return { event: eventMatch?.[1] ?? "message", data: dataMatch[1] };
 }
 
 export default function App() {
@@ -116,7 +118,9 @@ export default function App() {
   const [prompt, setPrompt] = useState("Summarize this image and identify its key information.");
   const [vlmProvider, setVlmProvider] = useState<Provider>("gemini");
   const [llmProvider, setLlmProvider] = useState<Provider>("gemini");
-  const [result, setResult] = useState<ComparisonResult | null>(null);
+  const [runId, setRunId] = useState("");
+  const [directVlm, setDirectVlm] = useState<ModelResult | null>(null);
+  const [structuredPipeline, setStructuredPipeline] = useState<StructuredPipelineResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedbackBusy, setFeedbackBusy] = useState(false);
   const [error, setError] = useState("");
@@ -131,6 +135,8 @@ export default function App() {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
   }, [previewUrl]);
 
+  const hasStarted = busy || directVlm !== null || structuredPipeline !== null;
+
   async function runComparison(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!file || !prompt.trim()) {
@@ -141,26 +147,74 @@ export default function App() {
     setBusy(true);
     setError("");
     setFeedbackMessage("");
-    setResult(null);
+    setRunId("");
+    setDirectVlm(null);
+    setStructuredPipeline(null);
+    setPreferred("tie");
+    setDirectRating(0);
+    setStructuredRating(0);
+    setComment("");
+
     try {
       const body = new FormData();
       body.append("file", file);
       body.append("prompt", prompt);
       body.append("vlm_provider", vlmProvider);
       body.append("llm_provider", llmProvider);
-      const response = await fetch(API_BASE + "/api/v1/compare", {
+
+      const response = await fetch(API_BASE + "/api/v1/compare/stream", {
         method: "POST",
         body,
       });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.detail || "The comparison request failed.");
+
+      if (!response.ok || !response.body) {
+        let detail = "The comparison request failed.";
+        try {
+          const data = await response.json();
+          detail = data.detail || detail;
+        } catch {
+          // Non-JSON error body; keep the default message.
+        }
+        throw new Error(detail);
       }
-      setResult(data as ComparisonResult);
-      setPreferred("tie");
-      setDirectRating(0);
-      setStructuredRating(0);
-      setComment("");
+
+      // The backend streams Server-Sent Events: each path's own event arrives
+      // the moment that path finishes, so cards render independently instead
+      // of waiting for the slower path.
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let streamError = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let separatorIndex = buffer.indexOf("\n\n");
+        while (separatorIndex !== -1) {
+          const frame = parseSseFrame(buffer.slice(0, separatorIndex));
+          buffer = buffer.slice(separatorIndex + 2);
+          separatorIndex = buffer.indexOf("\n\n");
+          if (!frame || !frame.data) continue;
+
+          const payload = JSON.parse(frame.data);
+          if (frame.event === "direct_vlm") {
+            setRunId(payload.run_id);
+            setDirectVlm(payload);
+          } else if (frame.event === "structured_pipeline") {
+            setRunId(payload.run_id);
+            setStructuredPipeline(payload);
+          } else if (frame.event === "comparison") {
+            setBusy(false);
+          } else if (frame.event === "error") {
+            streamError = payload.error || "The comparison request failed.";
+            setBusy(false);
+          }
+        }
+      }
+
+      if (streamError) setError(streamError);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to reach the API.");
     } finally {
@@ -169,7 +223,7 @@ export default function App() {
   }
 
   async function submitFeedback() {
-    if (!result) return;
+    if (!runId) return;
     setFeedbackBusy(true);
     setFeedbackMessage("");
     setError("");
@@ -178,7 +232,7 @@ export default function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          run_id: result.run_id,
+          run_id: runId,
           preferred_path: preferred,
           direct_vlm_rating: directRating || null,
           structured_pipeline_rating: structuredRating || null,
@@ -194,6 +248,16 @@ export default function App() {
       setFeedbackBusy(false);
     }
   }
+
+  const structuredMetrics: ModelResult | null = structuredPipeline
+    ? {
+        ...(structuredPipeline.provider_result || {}),
+        path_seconds: structuredPipeline.path_seconds,
+        cost_estimate_usd: structuredPipeline.cost_estimate_usd,
+        cost_scope: structuredPipeline.cost_scope,
+        error: structuredPipeline.error || structuredPipeline.provider_result?.error,
+      }
+    : null;
 
   return (
     <main className="page-shell">
@@ -283,14 +347,14 @@ export default function App() {
         {error && <div className="alert error-alert" role="alert">{error}</div>}
       </section>
 
-      {busy && (
+      {busy && !directVlm && !structuredPipeline && (
         <section className="loading-panel">
           <span className="spinner dark-spinner" />
-          <div><strong>Running both approaches</strong><p>Local OCR and detection may take longer on the first run while models load.</p></div>
+          <div><strong>Running both approaches</strong><p>Each card below will render as soon as its own path finishes — local OCR and detection may take longer on the first run while models load.</p></div>
         </section>
       )}
 
-      {result && (
+      {hasStarted && (
         <>
           <section className="results-section">
             <div className="section-title">
@@ -298,26 +362,26 @@ export default function App() {
                 <p className="eyebrow">02 / RESULTS</p>
                 <h2>Compare the outputs</h2>
               </div>
-              <span className="run-id">Run {result.run_id.slice(0, 8)}</span>
+              {runId && <span className="run-id">Run {runId.slice(0, 8)}</span>}
             </div>
             <div className="results-grid">
               <ResultCard
                 title="Direct VLM"
                 subtitle="BASELINE · IMAGE → VISION MODEL"
-                answer={result.direct_vlm.text}
-                provider={result.direct_vlm.provider}
-                model={result.direct_vlm.model}
-                elapsed={result.comparison.direct_vlm_seconds}
-                result={result.direct_vlm}
+                answer={directVlm?.text}
+                provider={directVlm?.provider}
+                model={directVlm?.model}
+                loading={directVlm === null}
+                result={directVlm}
               />
               <ResultCard
                 title="Structured pipeline"
                 subtitle="OCR + YOLO26 / OPENVINO → TEXT MODEL"
-                answer={result.structured_pipeline.answer}
-                provider={result.structured_pipeline.provider}
-                model={result.structured_pipeline.model}
-                elapsed={result.comparison.structured_pipeline_seconds}
-                result={{ ...(result.structured_pipeline.provider_result || {}), cost_scope: result.structured_pipeline.cost_scope, cost_estimate_usd: result.structured_pipeline.cost_estimate_usd }}
+                answer={structuredPipeline?.answer}
+                provider={structuredPipeline?.provider}
+                model={structuredPipeline?.model}
+                loading={structuredPipeline === null}
+                result={structuredMetrics}
               />
             </div>
             <p className="footnote">
@@ -326,30 +390,30 @@ export default function App() {
             </p>
           </section>
 
-          {result.structured_pipeline.representation && (
+          {structuredPipeline?.representation && (
             <details className="evidence-panel">
               <summary>
                 <span><strong>Inspect structured image evidence</strong><small>OCR text and object detections sent to the text model</small></span>
                 <span className="summary-count">
-                  {(result.structured_pipeline.representation.ocr_regions?.length || 0) + " text regions · " + (result.structured_pipeline.representation.detections?.length || 0) + " objects"}
+                  {(structuredPipeline.representation.ocr_regions?.length || 0) + " text regions · " + (structuredPipeline.representation.detections?.length || 0) + " objects"}
                 </span>
               </summary>
               <div className="evidence-content">
                 <h3>Recognized text</h3>
-                {(result.structured_pipeline.representation.ocr_regions || []).length ? (
-                  <ul>{result.structured_pipeline.representation.ocr_regions?.map((item, index) => (
+                {(structuredPipeline.representation.ocr_regions || []).length ? (
+                  <ul>{structuredPipeline.representation.ocr_regions?.map((item, index) => (
                     <li key={index + "-" + item.text}><span>{item.text}</span><small>{item.confidence == null ? "Confidence unavailable" : "Confidence " + (item.confidence * 100).toFixed(0) + "%"}</small></li>
                   ))}</ul>
                 ) : <p>No text regions were detected.</p>}
                 <h3>Detected objects</h3>
-                {(result.structured_pipeline.representation.detections || []).length ? (
-                  <ul>{result.structured_pipeline.representation.detections?.map((item, index) => (
+                {(structuredPipeline.representation.detections || []).length ? (
+                  <ul>{structuredPipeline.representation.detections?.map((item, index) => (
                     <li key={index + "-" + item.label}><span>{item.label}</span><small>{(item.confidence * 100).toFixed(0) + "% confidence"}</small></li>
                   ))}</ul>
                 ) : <p>No objects were detected.</p>}
                 <h3>Spatial relationships</h3>
-                {(result.structured_pipeline.representation.relationships || []).length ? (
-                  <ul>{result.structured_pipeline.representation.relationships?.map((item, index) => (
+                {(structuredPipeline.representation.relationships || []).length ? (
+                  <ul>{structuredPipeline.representation.relationships?.map((item, index) => (
                     <li key={index + "-" + item.subject_label + "-" + item.object_label}>
                       <span>{item.subject_label + " " + item.relation.replaceAll("_", " ") + " " + item.object_label}</span>
                     </li>
@@ -359,61 +423,63 @@ export default function App() {
             </details>
           )}
 
-          <section className="feedback-panel">
-            <div className="section-title">
-              <div>
-                <p className="eyebrow">03 / HUMAN EVALUATION</p>
-                <h2>Which result worked better?</h2>
+          {directVlm && structuredPipeline && (
+            <section className="feedback-panel">
+              <div className="section-title">
+                <div>
+                  <p className="eyebrow">03 / HUMAN EVALUATION</p>
+                  <h2>Which result worked better?</h2>
+                </div>
               </div>
-            </div>
-            <div className="preference-options">
-              {([
-                ["direct_vlm", "Direct VLM", "The original image produced a better answer."],
-                ["structured_pipeline", "Structured pipeline", "OCR and object evidence were enough."],
-                ["tie", "About the same", "Neither answer was clearly better."],
-              ] as const).map(([value, label, description]) => (
-                <button
-                  type="button"
-                  key={value}
-                  className={"preference-option " + (preferred === value ? "selected" : "")}
-                  onClick={() => setPreferred(value)}
-                  aria-pressed={preferred === value}
-                >
-                  <span className="radio-indicator" />
-                  <span><strong>{label}</strong><small>{description}</small></span>
+              <div className="preference-options">
+                {([
+                  ["direct_vlm", "Direct VLM", "The original image produced a better answer."],
+                  ["structured_pipeline", "Structured pipeline", "OCR and object evidence were enough."],
+                  ["tie", "About the same", "Neither answer was clearly better."],
+                ] as const).map(([value, label, description]) => (
+                  <button
+                    type="button"
+                    key={value}
+                    className={"preference-option " + (preferred === value ? "selected" : "")}
+                    onClick={() => setPreferred(value)}
+                    aria-pressed={preferred === value}
+                  >
+                    <span className="radio-indicator" />
+                    <span><strong>{label}</strong><small>{description}</small></span>
+                  </button>
+                ))}
+              </div>
+              <div className="rating-grid">
+                <div className="rating-block">
+                  <label>Direct VLM rating</label>
+                  <div className="rating-buttons" role="group" aria-label="Direct VLM rating from 1 to 5">
+                    {[1, 2, 3, 4, 5].map((rating) => (
+                      <button key={rating} type="button" className={directRating === rating ? "active" : ""} onClick={() => setDirectRating(rating)}>{rating}</button>
+                    ))}
+                  </div>
+                  <small>1 = poor · 5 = excellent</small>
+                </div>
+                <div className="rating-block">
+                  <label>Structured pipeline rating</label>
+                  <div className="rating-buttons" role="group" aria-label="Structured pipeline rating from 1 to 5">
+                    {[1, 2, 3, 4, 5].map((rating) => (
+                      <button key={rating} type="button" className={structuredRating === rating ? "active" : ""} onClick={() => setStructuredRating(rating)}>{rating}</button>
+                    ))}
+                  </div>
+                  <small>1 = poor · 5 = excellent</small>
+                </div>
+              </div>
+              <label className="comment-label" htmlFor="comment">Optional notes</label>
+              <textarea id="comment" rows={3} maxLength={2000} value={comment} onChange={(event) => setComment(event.target.value)} placeholder="What was missing, incorrect, or especially useful?" />
+              <div className="feedback-footer">
+                <span>Feedback is linked to this experiment run.</span>
+                <button className="primary-button" type="button" onClick={submitFeedback} disabled={feedbackBusy}>
+                  {feedbackBusy ? "Saving…" : "Save evaluation"}
                 </button>
-              ))}
-            </div>
-            <div className="rating-grid">
-              <div className="rating-block">
-                <label>Direct VLM rating</label>
-                <div className="rating-buttons" role="group" aria-label="Direct VLM rating from 1 to 5">
-                  {[1, 2, 3, 4, 5].map((rating) => (
-                    <button key={rating} type="button" className={directRating === rating ? "active" : ""} onClick={() => setDirectRating(rating)}>{rating}</button>
-                  ))}
-                </div>
-                <small>1 = poor · 5 = excellent</small>
               </div>
-              <div className="rating-block">
-                <label>Structured pipeline rating</label>
-                <div className="rating-buttons" role="group" aria-label="Structured pipeline rating from 1 to 5">
-                  {[1, 2, 3, 4, 5].map((rating) => (
-                    <button key={rating} type="button" className={structuredRating === rating ? "active" : ""} onClick={() => setStructuredRating(rating)}>{rating}</button>
-                  ))}
-                </div>
-                <small>1 = poor · 5 = excellent</small>
-              </div>
-            </div>
-            <label className="comment-label" htmlFor="comment">Optional notes</label>
-            <textarea id="comment" rows={3} maxLength={2000} value={comment} onChange={(event) => setComment(event.target.value)} placeholder="What was missing, incorrect, or especially useful?" />
-            <div className="feedback-footer">
-              <span>Feedback is linked to this experiment run.</span>
-              <button className="primary-button" type="button" onClick={submitFeedback} disabled={feedbackBusy}>
-                {feedbackBusy ? "Saving…" : "Save evaluation"}
-              </button>
-            </div>
-            {feedbackMessage && <div className="alert success-alert" role="status">{feedbackMessage}</div>}
-          </section>
+              {feedbackMessage && <div className="alert success-alert" role="status">{feedbackMessage}</div>}
+            </section>
+          )}
         </>
       )}
 

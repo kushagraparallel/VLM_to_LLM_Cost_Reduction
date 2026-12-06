@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     yolo_image_size: int = Field(default=640, gt=0)
     yolo_device: str = "intel:cpu"
     paddleocr_language: str = "en"
+    preload_models_on_startup: bool = True
     max_upload_size_mb: int = Field(default=15, gt=0)
     results_db_path: str = "data/results.sqlite3"
     pricing_config_path: str = "config/model_pricing.json"

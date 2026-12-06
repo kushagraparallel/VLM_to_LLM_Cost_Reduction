@@ -1,14 +1,18 @@
 """FastAPI application entry point."""
 
 import logging
+from contextlib import asynccontextmanager
 from time import perf_counter
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 
 from app.comparison_routes import router as comparison_router
 from app.feedback_routes import router as feedback_router
 from app.routes import router as vision_router
+from app.services.paddle_ocr import warm_up as warm_up_ocr
+from app.services.yolo_detector import warm_up as warm_up_detector
 from app.settings import get_settings
 
 settings = get_settings()
@@ -19,6 +23,33 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Warm up heavy vision models at process startup instead of on first request.
+
+    Each model is warmed up independently: a failure (e.g. a missing exported
+    OpenVINO model) is logged but does not stop the server from starting, and
+    that model then falls back to lazy initialization on first use.
+    """
+    if settings.preload_models_on_startup:
+        started = perf_counter()
+        logger.info("model_preload_started")
+        try:
+            await run_in_threadpool(warm_up_ocr)
+            logger.info("model_preload_completed component=ocr duration_seconds=%.4f", perf_counter() - started)
+        except Exception:
+            logger.exception("model_preload_failed component=ocr")
+        detector_started = perf_counter()
+        try:
+            await run_in_threadpool(warm_up_detector)
+            logger.info("model_preload_completed component=detector duration_seconds=%.4f", perf_counter() - detector_started)
+        except Exception:
+            logger.exception("model_preload_failed component=detector")
+        logger.info("model_preload_finished duration_seconds=%.4f", perf_counter() - started)
+    yield
+
+
 app = FastAPI(
     title=settings.app_name,
     description=(
@@ -26,6 +57,7 @@ app = FastAPI(
         "pipeline followed by a text-only LLM."
     ),
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 origins = [origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()]

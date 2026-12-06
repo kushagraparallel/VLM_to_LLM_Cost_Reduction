@@ -29,10 +29,11 @@ The image and the user's prompt are sent to a configured vision-capable model. T
 - Preserve errors and partial results instead of silently comparing an answer against a failed run.
 
 ## Model loading
-Heavy models should be initialized lazily and reused within the process. Avoid loading model weights at module import time, especially for health checks and tests. OpenVINO model export/download artifacts should be kept out of Git.
+Heavy models are initialized lazily (`lru_cache`-wrapped getters) and reused within the process; loading never happens at module import time, so importing these modules for health checks and tests stays cheap. When the HTTP server starts, `app/main.py`'s lifespan handler calls each getter once (`PRELOAD_MODELS_ON_STARTUP`, default enabled) so PaddleOCR and the YOLO/OpenVINO detector are already loaded before the first request, instead of the first request paying that latency. Preloading is per-model and best-effort: a failure (e.g. a missing exported OpenVINO model) is logged and does not stop the server from starting; that model simply falls back to lazy initialization on its first real use. Set `PRELOAD_MODELS_ON_STARTUP=false` to keep fully lazy loading (e.g. for a fast-starting dev/test process). OpenVINO model export/download artifacts should be kept out of Git.
 
 ## Logging and concurrency
 
+- `POST /api/v1/compare` runs both paths concurrently but returns one JSON response only once both have finished. `POST /api/v1/compare/stream` runs the same two paths concurrently and streams a Server-Sent Event per path the moment that path finishes (`direct_vlm`, `structured_pipeline`, in whichever order they complete), followed by a `comparison` summary and a `done` event; this lets a client render each result independently instead of waiting for the slower path.
 - Configure application logging through `LOG_LEVEL` (defaults to `INFO`); use `DEBUG` for local troubleshooting.
 - Request middleware records request start/completion, HTTP status, duration, and an optional caller-supplied `X-Request-ID`. It does not log prompts, credentials, or image contents.
 - Route, OCR, detector, comparison, provider, and SQLite operations log stage start/completion and failures with durations or item counts where useful.

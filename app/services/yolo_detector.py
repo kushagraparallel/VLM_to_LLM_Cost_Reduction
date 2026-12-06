@@ -31,6 +31,11 @@ def _get_detector() -> Any:
     return model
 
 
+def warm_up() -> None:
+    """Eagerly load the OpenVINO model so the first request does not pay load latency."""
+    _get_detector()
+
+
 def detect_objects(image: Image.Image) -> list[dict[str, Any]]:
     """Detect objects and return pixel and normalized bounding boxes."""
     started = perf_counter()
