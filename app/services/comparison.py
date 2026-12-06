@@ -17,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.providers import GenerationResult, ModelProvider
 from app.services.experiment_store import save_ai_call
-from app.services.paddle_ocr import extract_text
+from app.services.ocr_process_pool import extract_text_in_process
 from app.services.representation import (
     STRUCTURED_IMAGE_SYSTEM_INSTRUCTION,
     build_structured_user_message,
@@ -195,7 +195,10 @@ async def _run_structured_pipeline_path(
 
     async def timed_ocr() -> tuple[list[dict[str, Any]], float]:
         started = perf_counter()
-        regions = await run_in_threadpool(extract_text, image_array)
+        # A separate process, not run_in_threadpool: PaddleOCR's predict()
+        # holds the GIL for its whole duration, which would otherwise starve
+        # the concurrently-running direct-VLM provider call and detection.
+        regions = await extract_text_in_process(image_array)
         return regions, round(perf_counter() - started, 6)
 
     async def timed_detection() -> tuple[list[dict[str, Any]], float]:

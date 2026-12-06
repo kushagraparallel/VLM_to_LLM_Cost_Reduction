@@ -8,7 +8,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.schemas import ImageStructure
 from app.services.image_processing import InvalidImageError, decode_image
-from app.services.paddle_ocr import extract_text
+from app.services.ocr_process_pool import extract_text_in_process
 from app.services.representation import structure_to_dict
 from app.services.yolo_detector import detect_objects
 from app.settings import get_settings
@@ -40,7 +40,9 @@ async def extract_image_structure(file: UploadFile = File(...)) -> ImageStructur
     timings: dict[str, float] = {}
     try:
         started = perf_counter()
-        ocr_regions = await run_in_threadpool(extract_text, image_array)
+        # A separate process, not run_in_threadpool: PaddleOCR's predict()
+        # holds the GIL for its whole duration (see ocr_process_pool.py).
+        ocr_regions = await extract_text_in_process(image_array)
         timings["ocr_seconds"] = round(perf_counter() - started, 6)
         logger.info("vision_ocr_completed regions=%s duration_seconds=%.4f", len(ocr_regions), timings["ocr_seconds"])
 

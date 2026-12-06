@@ -53,6 +53,11 @@ class Settings(BaseSettings):
     # per-language default is used for any other language.
     paddleocr_detection_model_name: str | None = None
     paddleocr_recognition_model_name: str | None = None
+    # PaddleOCR's predict() call holds Python's GIL for its whole duration
+    # (confirmed empirically), so it runs in a separate process rather than
+    # a thread. Each worker duplicates the OCR model in memory, so keep this
+    # small; 1 is enough for a single-user/low-concurrency deployment.
+    ocr_process_pool_workers: int = Field(default=1, ge=1)
     preload_models_on_startup: bool = True
     structured_evidence_max_tokens: int = Field(default=6000, gt=0)
     max_upload_size_mb: int = Field(default=15, gt=0)

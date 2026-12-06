@@ -11,7 +11,8 @@ from starlette.concurrency import run_in_threadpool
 from app.comparison_routes import router as comparison_router
 from app.feedback_routes import router as feedback_router
 from app.routes import router as vision_router
-from app.services.paddle_ocr import warm_up as warm_up_ocr
+from app.services.ocr_process_pool import shutdown_pool as shutdown_ocr_pool
+from app.services.ocr_process_pool import warm_up_pool as warm_up_ocr_pool
 from app.services.yolo_detector import warm_up as warm_up_detector
 from app.settings import get_settings
 
@@ -30,13 +31,15 @@ async def lifespan(app: FastAPI):
 
     Each model is warmed up independently: a failure (e.g. a missing exported
     OpenVINO model) is logged but does not stop the server from starting, and
-    that model then falls back to lazy initialization on first use.
+    that model then falls back to lazy initialization on first use. OCR runs
+    in its own worker process (see ocr_process_pool.py), so warming it up
+    here starts that process rather than loading the model in this one.
     """
     if settings.preload_models_on_startup:
         started = perf_counter()
         logger.info("model_preload_started")
         try:
-            await run_in_threadpool(warm_up_ocr)
+            await warm_up_ocr_pool()
             logger.info("model_preload_completed component=ocr duration_seconds=%.4f", perf_counter() - started)
         except Exception:
             logger.exception("model_preload_failed component=ocr")
@@ -48,6 +51,7 @@ async def lifespan(app: FastAPI):
             logger.exception("model_preload_failed component=detector")
         logger.info("model_preload_finished duration_seconds=%.4f", perf_counter() - started)
     yield
+    shutdown_ocr_pool()
 
 
 app = FastAPI(
