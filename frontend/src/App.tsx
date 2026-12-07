@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkMath from "remark-math";
@@ -136,8 +137,8 @@ function normalizeLatexDelimiters(text: string): string {
 export default function App() {
   const [file, setFile] = useState<File | null>(null);
   const [prompt, setPrompt] = useState("Summarize this image and identify its key information.");
-  const [vlmProvider, setVlmProvider] = useState<Provider>("gemini");
-  const [llmProvider, setLlmProvider] = useState<Provider>("gemini");
+  const [vlmProvider, setVlmProvider] = useState<Provider>("groq");
+  const [llmProvider, setLlmProvider] = useState<Provider>("groq");
   const [runId, setRunId] = useState("");
   const [directVlm, setDirectVlm] = useState<ModelResult | null>(null);
   const [structuredPipeline, setStructuredPipeline] = useState<StructuredPipelineResult | null>(null);
@@ -286,7 +287,10 @@ export default function App() {
           <span className="brand-mark">V</span>
           <span>Vision Cost Lab</span>
         </a>
-        <span className="status-pill"><span className="status-dot" /> Experiment workspace</span>
+        <nav className="topbar-actions">
+          <Link className="nav-button" to="/history">History</Link>
+          <span className="status-pill"><span className="status-dot" /> Experiment workspace</span>
+        </nav>
       </header>
 
       <section className="hero">

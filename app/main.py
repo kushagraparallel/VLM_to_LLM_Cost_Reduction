@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.comparison_routes import router as comparison_router
 from app.feedback_routes import router as feedback_router
+from app.history_routes import router as history_router
 from app.routes import router as vision_router
 from app.services.ocr_process_pool import shutdown_pool as shutdown_ocr_pool
 from app.services.ocr_process_pool import warm_up_pool as warm_up_ocr_pool
@@ -77,6 +78,7 @@ app.add_middleware(
 app.include_router(vision_router)
 app.include_router(comparison_router)
 app.include_router(feedback_router)
+app.include_router(history_router)
 
 
 @app.middleware("http")

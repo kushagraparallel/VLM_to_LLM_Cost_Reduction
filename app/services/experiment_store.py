@@ -128,6 +128,161 @@ def save_comparison(database_path: str, result: dict[str, Any]) -> None:
     logger.info("comparison_persistence_completed run_id=%s", result.get("run_id"))
 
 
+def _summarize_run(row: tuple) -> dict[str, Any]:
+    """Reduce one stored comparison run to the fields the history view needs."""
+    run_id, created_at, prompt, result_json, preferred_path, direct_rating, structured_rating, comment = row
+    result = json.loads(result_json)
+    direct = result.get("direct_vlm") or {}
+    structured = result.get("structured_pipeline") or {}
+    structured_provider_result = structured.get("provider_result") or {}
+    return {
+        "run_id": run_id,
+        "created_at": created_at,
+        "prompt": prompt,
+        "direct_vlm": {
+            "provider": direct.get("provider"),
+            "model": direct.get("model"),
+            "path_seconds": direct.get("path_seconds"),
+            "cost_usd": direct.get("estimated_cost_usd"),
+            "input_tokens": direct.get("input_tokens"),
+            "output_tokens": direct.get("output_tokens"),
+            "error": direct.get("error"),
+        },
+        "structured_pipeline": {
+            "provider": structured.get("provider"),
+            "model": structured.get("model"),
+            "path_seconds": structured.get("path_seconds"),
+            "cost_usd": structured.get("cost_estimate_usd"),
+            "input_tokens": structured_provider_result.get("input_tokens"),
+            "output_tokens": structured_provider_result.get("output_tokens"),
+            "error": structured.get("error") or structured_provider_result.get("error"),
+        },
+        "preferred_path": preferred_path,
+        "direct_vlm_rating": direct_rating,
+        "structured_pipeline_rating": structured_rating,
+        "comment": comment,
+    }
+
+
+def list_runs(database_path: str, limit: int, offset: int) -> tuple[list[dict[str, Any]], int]:
+    """Return a page of past comparison runs, most recent first, with their total count."""
+    logger.debug("history_list_runs_started limit=%s offset=%s", limit, offset)
+    initialize_store(database_path)
+    with closing(_connect(database_path)) as connection:
+        total = connection.execute("SELECT COUNT(*) FROM comparison_runs").fetchone()[0]
+        rows = connection.execute(
+            """
+            SELECT r.run_id, r.created_at, r.prompt, r.result_json,
+                   f.preferred_path, f.direct_vlm_rating, f.structured_pipeline_rating, f.comment
+            FROM comparison_runs r
+            LEFT JOIN comparison_feedback f ON r.run_id = f.run_id
+            ORDER BY r.created_at DESC
+            LIMIT ? OFFSET ?
+            """,
+            (limit, offset),
+        ).fetchall()
+    return [_summarize_run(row) for row in rows], total
+
+
+def _average(values: list[float]) -> float | None:
+    return round(sum(values) / len(values), 6) if values else None
+
+
+def get_history_stats(database_path: str, limit: int) -> dict[str, Any]:
+    """Aggregate recent comparison runs into averages, a time series, and preference counts."""
+    logger.debug("history_stats_started limit=%s", limit)
+    initialize_store(database_path)
+    with closing(_connect(database_path)) as connection:
+        total_runs = connection.execute("SELECT COUNT(*) FROM comparison_runs").fetchone()[0]
+        rows = connection.execute(
+            """
+            SELECT r.run_id, r.created_at, r.result_json, f.preferred_path
+            FROM comparison_runs r
+            LEFT JOIN comparison_feedback f ON r.run_id = f.run_id
+            ORDER BY r.created_at ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+    timeseries = []
+    direct_latencies: list[float] = []
+    structured_latencies: list[float] = []
+    direct_costs: list[float] = []
+    structured_costs: list[float] = []
+    direct_input_tokens: list[float] = []
+    direct_output_tokens: list[float] = []
+    structured_input_tokens: list[float] = []
+    structured_output_tokens: list[float] = []
+    preference_counts = {"direct_vlm": 0, "structured_pipeline": 0, "tie": 0, "unrated": 0}
+    direct_error_count = 0
+    structured_error_count = 0
+
+    for run_id, created_at, result_json, preferred_path in rows:
+        result = json.loads(result_json)
+        direct = result.get("direct_vlm") or {}
+        structured = result.get("structured_pipeline") or {}
+        structured_provider_result = structured.get("provider_result") or {}
+
+        direct_latency = direct.get("path_seconds")
+        structured_latency = structured.get("path_seconds")
+        direct_cost = direct.get("estimated_cost_usd")
+        structured_cost = structured.get("cost_estimate_usd")
+
+        if direct_latency is not None:
+            direct_latencies.append(direct_latency)
+        if structured_latency is not None:
+            structured_latencies.append(structured_latency)
+        if direct_cost is not None:
+            direct_costs.append(direct_cost)
+        if structured_cost is not None:
+            structured_costs.append(structured_cost)
+        if direct.get("input_tokens") is not None:
+            direct_input_tokens.append(direct["input_tokens"])
+        if direct.get("output_tokens") is not None:
+            direct_output_tokens.append(direct["output_tokens"])
+        if structured_provider_result.get("input_tokens") is not None:
+            structured_input_tokens.append(structured_provider_result["input_tokens"])
+        if structured_provider_result.get("output_tokens") is not None:
+            structured_output_tokens.append(structured_provider_result["output_tokens"])
+
+        if direct.get("error"):
+            direct_error_count += 1
+        if structured.get("error") or structured_provider_result.get("error"):
+            structured_error_count += 1
+
+        preference_counts[preferred_path or "unrated"] = preference_counts.get(preferred_path or "unrated", 0) + 1
+
+        timeseries.append(
+            {
+                "run_id": run_id,
+                "created_at": created_at,
+                "direct_vlm_seconds": direct_latency,
+                "structured_pipeline_seconds": structured_latency,
+                "direct_vlm_cost_usd": direct_cost,
+                "structured_pipeline_cost_usd": structured_cost,
+            }
+        )
+
+    logger.debug("history_stats_completed runs_considered=%s", len(rows))
+    return {
+        "total_runs": total_runs,
+        "averages": {
+            "direct_vlm_seconds": _average(direct_latencies),
+            "structured_pipeline_seconds": _average(structured_latencies),
+            "direct_vlm_cost_usd": _average(direct_costs),
+            "structured_pipeline_cost_usd": _average(structured_costs),
+            "direct_vlm_input_tokens": _average(direct_input_tokens),
+            "direct_vlm_output_tokens": _average(direct_output_tokens),
+            "structured_pipeline_input_tokens": _average(structured_input_tokens),
+            "structured_pipeline_output_tokens": _average(structured_output_tokens),
+        },
+        "error_counts": {"direct_vlm": direct_error_count, "structured_pipeline": structured_error_count},
+        "preference_counts": preference_counts,
+        "timeseries": timeseries,
+    }
+
+
 def save_feedback(
     database_path: str,
     *,
