@@ -2,7 +2,6 @@
 
 import json
 import logging
-from io import BytesIO
 from time import perf_counter
 from uuid import uuid4
 
@@ -12,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.services.comparison import _resolve_pipeline, run_comparison, run_comparison_stream
 from app.services.experiment_store import save_comparison
-from app.services.image_processing import InvalidImageError, decode_image
+from app.services.image_processing import InvalidImageError, decode_image, encode_for_vlm_upload
 from app.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -63,13 +62,9 @@ async def compare_image_models(
         logger.warning("comparison_image_validation_failed error=%s", exc)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    # Normalize supported image formats so each provider receives consistent PNG bytes.
-    def normalize_image() -> bytes:
-        buffer = BytesIO()
-        image.save(buffer, format="PNG")
-        return buffer.getvalue()
-
-    normalized_image_bytes = await run_in_threadpool(normalize_image)
+    # Downscale/compress for the VLM upload; OCR and detection run on `image`/
+    # `image_array` below and are unaffected by this.
+    normalized_image_bytes, normalized_mime_type = await run_in_threadpool(encode_for_vlm_upload, image)
     logger.info("comparison_image_normalized bytes=%s", len(normalized_image_bytes))
 
     run_id = str(uuid4())
@@ -80,7 +75,7 @@ async def compare_image_models(
             image_bytes=normalized_image_bytes,
             image=image,
             image_array=image_array,
-            mime_type="image/png",
+            mime_type=normalized_mime_type,
             user_prompt=user_prompt,
             vlm_provider_override=selected_vlm_provider,
             llm_provider_override=selected_llm_provider,
@@ -143,12 +138,7 @@ async def compare_image_models_stream(
         logger.warning("comparison_stream_image_validation_failed error=%s", exc)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    def normalize_image() -> bytes:
-        buffer = BytesIO()
-        image.save(buffer, format="PNG")
-        return buffer.getvalue()
-
-    normalized_image_bytes = await run_in_threadpool(normalize_image)
+    normalized_image_bytes, normalized_mime_type = await run_in_threadpool(encode_for_vlm_upload, image)
     logger.info("comparison_stream_image_normalized bytes=%s", len(normalized_image_bytes))
 
     run_id = str(uuid4())
@@ -161,7 +151,7 @@ async def compare_image_models_stream(
                 image_bytes=normalized_image_bytes,
                 image=image,
                 image_array=image_array,
-                mime_type="image/png",
+                mime_type=normalized_mime_type,
                 user_prompt=user_prompt,
                 vlm_provider_override=selected_vlm_provider,
                 llm_provider_override=selected_llm_provider,
